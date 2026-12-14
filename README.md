@@ -1,6 +1,6 @@
 # IIS2heal
 
-PowerShell scripts that check and fix the three December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys where that's needed. Run the wrapper once and it does the next step that's due. Run it again after each restart until it reports `COMPLETE`.
+PowerShell scripts that check and fix the three December 2026 IIS vulnerabilities on Windows Server, then rotate ASP.NET machine keys where that's needed. On Windows 10 and 11 they check only (see [Windows 10 and 11](#windows-10-and-11)). Run the wrapper once and it does the next step that's due. Run it again after each restart until it reports `COMPLETE`.
 
 | Name | CVE | What it is | What fixes it |
 |---|---|---|---|
@@ -17,7 +17,7 @@ Open PowerShell **as administrator** on the server and run one of these:
 irm a.xon.ac/iis2heal | iex
 
 # Full address (works from anywhere)
-irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
+irm https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
 ```
 
 It asks up to three questions, so you don't need to set any variables:
@@ -47,7 +47,7 @@ The wrapper downloads the other scripts from this repository each time it runs. 
 To run one script on its own, swap in its file name:
 
 ```powershell
-irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE-2026-145705.ps1 | iex
+irm https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main/Verify-CVE-2026-145705.ps1 | iex
 ```
 
 ### Fixed builds
@@ -61,6 +61,18 @@ irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Verify-CVE
 | 23H2 | Not covered (no December update) | Not affected | No update (out of support) |
 | 2012 / 2012 R2 | No update (out of support since October 13, 2026; the NemesIIS researchers report it is vulnerable) | Not listed | No update (out of support) |
 
+Windows 10 and 11 releases that share a servicing branch with a Server version get the same build number from the same update, so the checks use that Server's fixed build:
+
+| Windows 10 / 11 | Same branch as | NemesIIS (.NET) | IIS2Bleed (OS build) | CVE-2026-105519 (OS build) |
+|---|---|---|---|---|
+| Windows 10 1607 / LTSB 2016 | Server 2016 | 14393.9782 | Not affected | 14393.9784 |
+| Windows 10 1809 / LTSC 2019 | Server 2019 | .NET file versions, as Server 2019 | 17763.9623 | 17763.9625 |
+| Windows 10 21H2 LTSC / 22H2 | none | .NET 4.8 / 4.8.1 file versions; 3.5 not set yet | Not set yet | Not set yet |
+| Windows 11 24H2 / LTSC 2024 | Server 2025 | .NET file versions, as Server 2025 | 26100.34029 | 26100.34034 |
+| Windows 11 25H2 | Windows 11 24H2 | .NET file versions, as Server 2025 | 26200.34029 | 26200.34034 |
+
+"Not set yet" rows report `REVIEW` until the fixed builds from the CVE records are added to the `$clientFixes` / `$clientNet` tables in the verify scripts. Client KB numbers aren't set yet either, so clients are judged by build and file version alone.
+
 A later cumulative update also passes, because it carries the fix. The IIS2Bleed check and fix also accept the December 10 out-of-band update by KB, so a server with that update waiting for a reboot reports "reboot pending" instead of getting the older December 8 update installed on top. On hotpatched Server 2025, hotpatch builds (26100.33917 to 33922) are numbered below the regular December update and a later hotpatch can replace an earlier one in the installed-updates list, so those hosts are judged by which hotpatch is listed, not by build number. Because Windows cumulative updates include every earlier fix, a server that passes the CVE-2026-105519 check also has the earlier IIS and HTTP.sys fixes, such as CVE-2026-119961 (IIS, November 2026) and CVE-2026-47291 (HTTP.sys, June 2026).
 
 ## Results
@@ -73,14 +85,27 @@ The wrapper ends with one line, for example `RESULT: COMPLETE | Host: WEB01 | Ne
 | `RESTART_SCHEDULED` | 0 | An update is installed and the restart is scheduled (`RebootAfter` was `true`). Run it again after the restart. |
 | `FAILED` | 1 | An install or the rotation failed. Read the step output above the result. |
 | `WAITING_FOR_REBOOT` | 2 | An update is installed and needs a restart that nobody scheduled. Restart, then run it again. |
-| `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025. On Server 2012 / 2012 R2 the line says that no fix exists: keep IIS off the internet, remove ASP.NET if nothing uses it, and upgrade or retire the server. |
+| `OUT_OF_SCOPE` | 3 | Not Windows Server 2016-2025 or Windows 10 / 11. On Server 2012 / 2012 R2 the line says that no fix exists: keep IIS off the internet, remove ASP.NET if nothing uses it, and upgrade or retire the server. |
 | `ERROR` | 4 | A script couldn't be downloaded or run. |
 | `NEEDS_REVIEW` | 5 | A check needs a person, for example an update listed as installed while the files are still old. |
 | `KEYS_TO_REVIEW` | 6 | Datto only: all fixes are in effect, but `web.config` holds a `machineKey` or passwords. |
 | `ALREADY_RUNNING` | 7 | Another run is still going on the same server, so this one did nothing. Check that run's result. |
 | `COMPROMISE_SUSPECTED` | 8 | All fixes are in effect, but the compromise check found a published indicator. The keys aren't rotated. Isolate the server and investigate (see [What this doesn't do](#what-this-doesnt-do)). If the only finding is a scanner's test request that got through, the line says so: check EDR process history for that time before deciding to isolate. |
+| `NOT_PATCHED` | 9 | Windows 10 / 11 only: a fix is missing. Install the December 2026 updates through Windows Update or your patch management, then run it again. On a release that no longer gets updates, the line says to upgrade it. |
 
 Only one run at a time works on a server: a second one stops straight away with `ALREADY_RUNNING`, because two runs would share the download folder and break each other.
+
+## Windows 10 and 11
+
+Run the same wrapper, or the verify scripts on their own. On Windows 10 and 11 nothing is installed: client devices get their updates from Windows Update or your patch management (for example Datto patch management), so the wrapper:
+
+1. Runs the three checks. Each one names the Windows release (LTSC and IoT editions included) and compares the build or .NET file versions with the fixed ones above.
+2. Ends with `NOT_PATCHED` (exit 9) and lists what's missing, `WAITING_FOR_REBOOT` / `RESTART_SCHEDULED` if a restart is pending, or `NEEDS_REVIEW` if a fixed build for that release isn't in the scripts yet.
+3. Once all fixes are in effect, runs the compromise check if you asked for it (only useful where IIS is installed), then ends with `COMPLETE`. Machine keys are reported by the IIS2Bleed check but not rotated: `Rotate-IISMachineKey.ps1` is for IIS on Windows Server.
+
+Releases that no longer get monthly updates (Windows 11 21H2-23H2, Windows 11 24H2 Home and Pro after October 13, 2026, Windows 10 LTSB 2016 and older Windows 10 releases) report `NOT_PATCHED` with advice to upgrade. Windows 10 22H2 gets the December updates only with Extended Security Updates (ESU); the line says so.
+
+While a client's KB isn't set in the scripts, a pending restart can't be told apart from a missing fix, so a client below the fixed build with a restart pending reports `PENDING_REBOOT`. Restart and check again.
 
 ## Running from Datto RMM
 
@@ -139,7 +164,7 @@ It never prints key values. It doesn't change connection-string passwords, which
 irm a.xon.ac/iishunt | iex
 
 # Full address (works from anywhere)
-irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
+irm https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
 ```
 
 It checks:
@@ -160,7 +185,7 @@ Patching closes the hole. It doesn't remove an attacker who already got in. If y
 
 ## Requirements
 
-- Windows Server 2016, 2019, 2022 or 2025. IIS2Bleed only affects 2019, 2022 and 2025; CVE-2026-105519 affects all four.
+- Windows Server 2016, 2019, 2022 or 2025. IIS2Bleed only affects 2019, 2022 and 2025; CVE-2026-105519 affects all four. Windows 10 and 11 are checked only (see [Windows 10 and 11](#windows-10-and-11)).
 - Windows PowerShell 5.1, run as administrator or SYSTEM. 32-bit hosts are handled.
 - Outbound HTTPS to `raw.githubusercontent.com`, the Microsoft Update Catalog (`www.catalog.update.microsoft.com`) and its download hosts (`catalog.s.download.windowsupdate.com`, `catalog.sf.dl.delivery.mp.microsoft.com`).
 - Free space on the system drive for the Windows cumulative update: 6 GB on 2016 and 2019, 5 GB on 2022, 10 GB on 2025. Each script checks the space and stops if there isn't enough.

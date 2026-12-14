@@ -2,7 +2,8 @@
 .SYNOPSIS
     One Datto component for the December 2026 IIS flaws: installs the NemesIIS, IIS2Bleed and CVE-2026-105519
     fixes, waits for the reboot, then checks ASP.NET machine keys and rotates them if you say so. Run it again
-    after each reboot until it reports COMPLETE.
+    after each reboot until it reports COMPLETE. On Windows 10 / 11 it checks only: it reports which fixes are
+    missing (NOT_PATCHED) and leaves installing them to Windows Update or patch management.
 
 .DESCRIPTION
     Each run does the next step that's due, then stops:
@@ -38,7 +39,8 @@
     FAILED              1     an install or the rotation failed; see the step output
     WAITING_FOR_REBOOT  2     an update is installed and needs a restart nobody scheduled: restart, then run this
                               again. Non-zero on purpose, so Datto shows Failure and someone restarts the server
-    OUT_OF_SCOPE        3     not Windows Server 2016-2025 (on 2012 / 2012 R2 the line says no fix exists for them)
+    OUT_OF_SCOPE        3     not Windows Server 2016-2025 or Windows 10 / 11 (on 2012 / 2012 R2 the line says no
+                              fix exists for them)
     ERROR               4     a script could not be downloaded or run
     NEEDS_REVIEW        5     a check result needs a person (for example REVIEW from a verify script)
     KEYS_TO_REVIEW      6     all fixes in effect; web.config holds a machineKey or passwords. Rotate (Apply = true)
@@ -47,6 +49,9 @@
                               result. Two runs at once would share the download folder and break each other
     COMPROMISE_SUSPECTED 8    all fixes in effect, but the compromise check found a published indicator: isolate
                               the server and investigate (report in C:\ProgramData\Axon\IISHunt); keys not rotated
+    NOT_PATCHED         9     Windows 10 / 11 only: a fix is missing. Install the December 2026 updates through
+                              Windows Update or patch management, then run this again. On a release that no longer
+                              gets updates the line says to upgrade it
 
     Datto RMM marks every non-zero exit as Failure. So a Failure there means "read the RESULT line", not always
     "broken": WAITING_FOR_REBOOT, KEYS_TO_REVIEW and ALREADY_RUNNING need a person, not a fix.
@@ -54,7 +59,7 @@
 
     In a console it asks everything it needs; no variables required. Run PowerShell as administrator, then:
       irm a.xon.ac/iis2heal | iex          (short link; works from inside the US only)
-      irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
+      irm https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main/Secure-IISServer.ps1 | iex
 
     Options (Datto RMM component variables; in a console they skip the matching question):
       RebootAfter = true|false      restart 5 minutes after an install that needs it (Datto default: don't restart)
@@ -70,7 +75,10 @@
     Keep the GitHub repository and the short-link service locked down.
 
 .NOTES
-    Version 1.8, 2026-12-11. 1.8: when the compromise check's only HIGH findings are scanner tests (code ran but only
+    Version 1.9, 2026-12-14. 1.9: Windows 10 / 11, check only: runs the three checks and the optional compromise
+    check, installs nothing, and ends with NOT_PATCHED (exit 9) when a fix is missing; machine keys are reported,
+    not rotated. Needs the Verify-CVE-* scripts from the same date. REVIEW results carry the check's Note line.
+    1.8, 2026-12-11. 1.8: when the compromise check's only HIGH findings are scanner tests (code ran but only
     tested the server), the COMPROMISE_SUSPECTED line says to check EDR before isolating, as the check itself does.
     1.7: optional compromise check (Find-IISCompromise.ps1) before the key step: Hunt
     variable, asked at the start in a console; COMPROMISE_SUSPECTED (exit 8) on a HIGH finding; "hunt" field in the
@@ -89,7 +97,7 @@
     Set the Datto component timeout to at least 120 minutes: one run can install the .NET and Windows updates.
 #>
 
-$Base = 'https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
+$Base = 'https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main'   # GitHub raw files: work from any country
 $Urls = @{
     CheckNemesIIS = "$Base/Verify-CVE-2026-142748.ps1"
     FixNemesIIS   = "$Base/Remediate-CVE-2026-142748.ps1"
@@ -155,6 +163,14 @@ function Invoke-Step {
     $step
 }
 
+function Get-StepNote {
+    # The "Note:" line a verify script prints under its RESULT line (empty if none)
+    param($Step)
+    if (-not $Step -or -not $Step.Output) { return '' }
+    $m = [regex]::Match($Step.Output, '(?m)^Note:\s*(.+?)\s*$')
+    if ($m.Success) { $m.Groups[1].Value } else { '' }
+}
+
 # Scripts run as their own 64-bit process, so their exit codes and $PSCommandPath work
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { $psExe = "$env:windir\Sysnative\WindowsPowerShell\v1.0\powershell.exe" }
 else                                                                              { $psExe = "$env:windir\System32\WindowsPowerShell\v1.0\powershell.exe" }
@@ -202,6 +218,13 @@ if (-not [string]::IsNullOrWhiteSpace($env:Hunt)) {
 }
 Remove-Item -Path Env:\RebootAfter, Env:\ResultUDF -ErrorAction SilentlyContinue
 
+# Windows 10 / 11: check only. The fix scripts install Server updates from fixed catalog links; client devices get
+# their updates from Windows Update or patch management, so the wrapper reports what's missing instead
+$cvNow       = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
+$isClient    = [string]$cvNow.InstallationType -eq 'Client'
+$missing     = New-Object System.Collections.Generic.List[string]
+$clientNotes = New-Object System.Collections.Generic.List[string]
+
 $state  = [ordered]@{ NemesIIS = '-'; IIS2Bleed = '-'; Bypass = '-'; Hunt = 'not run'; Keys = '-' }
 if (-not $iisHere -and -not $runHunt) { $state.Hunt = 'not run (no IIS)' }
 $final  = $null
@@ -221,7 +244,7 @@ try {
         $s = Invoke-Step 'CheckNemesIIS' $psExe $work 'Checking the NemesIIS fix (.NET update)...'; $state.NemesIIS = $s.Status
         if ($s.Status -eq 'OUT_OF_SCOPE') {
             $final  = 'OUT_OF_SCOPE'
-            $detail = 'not Windows Server 2016-2025'
+            $detail = 'not a Windows version these scripts cover (Windows Server 2016-2025, Windows 10 / 11)'
             # Server 2012 / 2012 R2: nothing to install, so say so rather than suggest the server isn't affected
             $cvKey = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion' -ErrorAction SilentlyContinue
             $osBld = [int]$cvKey.CurrentBuildNumber
@@ -231,10 +254,13 @@ try {
             }
             break
         }
-        if ($s.Status -eq 'REVIEW')       { $final = 'NEEDS_REVIEW'; $detail = 'NemesIIS check says REVIEW'; break }
+        if ($s.Status -eq 'REVIEW')       { $final = 'NEEDS_REVIEW'; $detail = 'NemesIIS check says REVIEW'; if (Get-StepNote $s) { $detail += ': ' + (Get-StepNote $s) }; break }
         if ($s.Status -eq 'ERROR')        { $final = 'ERROR'; $detail = 'NemesIIS check could not run'; break }
         if ($s.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
-        if ($s.Status -eq 'NOT_PATCHED') {
+        if ($s.Status -eq 'NOT_PATCHED' -and $isClient) {
+            $missing.Add('NemesIIS (.NET update)')
+            if (Get-StepNote $s) { $clientNotes.Add((Get-StepNote $s)) }
+        } elseif ($s.Status -eq 'NOT_PATCHED') {
             $f = Invoke-Step 'FixNemesIIS' $psExe $work 'Installing the NemesIIS fix (.NET update): usually a few minutes, up to 90 on Server 2016...'; $state.NemesIIS = "fix $($f.Status)"
             if ($f.Status -in 'FAILED', 'ERROR') { $final = 'FAILED'; $detail = "NemesIIS fix $($f.Status)"; break }
             if ($f.Status -eq 'REBOOT_REQUIRED') { $needReboot = $true }
@@ -249,17 +275,22 @@ try {
         $bleedText  = 'Checking the IIS2Bleed fix (December 8 Windows update)...'
         $bypassText = 'Checking the CVE-2026-105519 fix (December 10 out-of-band Windows update)...'
         $b = Invoke-Step 'CheckBleed' $psExe $work $bleedText; $state.IIS2Bleed = $b.Status
-        if ($b.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'IIS2Bleed check says REVIEW'; break }
+        if ($b.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'IIS2Bleed check says REVIEW'; if (Get-StepNote $b) { $detail += ': ' + (Get-StepNote $b) }; break }
         if ($b.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'IIS2Bleed check could not run'; break }
         $c = Invoke-Step 'CheckBypass' $psExe $work $bypassText; $state.Bypass = $c.Status
-        if ($c.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'CVE-2026-105519 check says REVIEW'; break }
+        if ($c.Status -eq 'REVIEW') { $final = 'NEEDS_REVIEW'; $detail = 'CVE-2026-105519 check says REVIEW'; if (Get-StepNote $c) { $detail += ': ' + (Get-StepNote $c) }; break }
         if ($c.Status -eq 'ERROR')  { $final = 'ERROR'; $detail = 'CVE-2026-105519 check could not run'; break }
         $bleedApplies = $b.Status -ne 'OUT_OF_SCOPE'
         if ($b.Status -eq 'PENDING_REBOOT' -or $c.Status -eq 'PENDING_REBOOT') { $needReboot = $true }
 
         # The out-of-band update is cumulative and carries the IIS2Bleed fix, so when it is missing it is the one
         # to install: one download and one restart instead of two
-        if ($c.Status -eq 'NOT_PATCHED') {
+        if ($isClient) {
+            # Windows 10 / 11: nothing is installed here; note what's missing
+            if ($b.Status -eq 'NOT_PATCHED') { $missing.Add('IIS2Bleed (Windows cumulative update)'); if (Get-StepNote $b) { $clientNotes.Add((Get-StepNote $b)) } }
+            if ($c.Status -eq 'NOT_PATCHED') { $missing.Add('CVE-2026-105519 (Windows cumulative update)'); if (Get-StepNote $c) { $clientNotes.Add((Get-StepNote $c)) } }
+            $fixName  = $null
+        } elseif ($c.Status -eq 'NOT_PATCHED') {
             $fixName  = 'FixBypass'; $fixLabel = 'CVE-2026-105519 fix'
             $fixText  = 'Installing the December 10 out-of-band cumulative update (fixes CVE-2026-105519 and IIS2Bleed): download, then 30-60 minutes to install, up to 90 on Server 2016...'
         } elseif ($b.Status -eq 'NOT_PATCHED') {
@@ -307,6 +338,20 @@ try {
             } else {
                 $detail = 'update installed, restart needed (RebootAfter was not true): restart, then run this again. Datto shows Failure so this gets looked at'
             }
+            if ($isClient) {
+                $detail = $detail -replace '^update installed, restart needed', 'restart pending' -replace 'the server', 'this device'
+                if ($missing.Count) { $detail += "; after the restart, check again: $($missing -join ', ') not in effect yet" }
+            }
+            break
+        }
+
+        # ---- Windows 10 / 11: report what's missing (nothing is installed on a client) ----
+        if ($isClient -and $missing.Count) {
+            $final  = 'NOT_PATCHED'
+            $detail = "Windows 10 / 11, check only: install the December 2026 updates through Windows Update or your patch management, then run this again. Missing: $($missing -join ', ')"
+            # Lifecycle advice (out of support, ESU) is the same in every check: show it once
+            $life = @($clientNotes | Where-Object { $_ -match 'stopped getting updates|Extended Security Updates' } | Select-Object -First 1)
+            if ($life.Count) { $detail += '. ' + [regex]::Match($life[0], 'Windows 1[01] [^/].*$').Value }
             break
         }
 
@@ -352,6 +397,18 @@ try {
         }
 
         # ---- 5. Machine keys ----
+        if ($isClient) {
+            # The rotation script is for IIS on Windows Server; on a client, report what the IIS2Bleed check found
+            $final = 'COMPLETE'
+            if ($b.Output -match 'machineKey settings found') {
+                $state.Keys = 'to review'
+                $detail = 'all fixes in effect (Windows 10 / 11, check only); IIS here has a machineKey in web.config (listed in the IIS2Bleed check above): change it by hand if this device faced the internet while unpatched'
+            } else {
+                $state.Keys = 'not needed'
+                $detail = 'all fixes in effect (Windows 10 / 11, check only)'
+            }
+            break
+        }
         if (-not $bleedApplies -and -not (Test-Truthy $env:Force)) {
             $state.Keys = 'not needed'; $final = 'COMPLETE'
             $detail = "all fixes in effect; IIS2Bleed doesn't affect this Windows version, so no key rotation"
@@ -415,7 +472,7 @@ try {
 
 if ($huntNote -and $final -ne 'COMPROMISE_SUSPECTED') { $detail += $huntNote }
 $exitCodes = @{ COMPLETE = 0; RESTART_SCHEDULED = 0; FAILED = 1; WAITING_FOR_REBOOT = 2; OUT_OF_SCOPE = 3; ERROR = 4
-                NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7; COMPROMISE_SUSPECTED = 8 }
+                NEEDS_REVIEW = 5; KEYS_TO_REVIEW = 6; ALREADY_RUNNING = 7; COMPROMISE_SUSPECTED = 8; NOT_PATCHED = 9 }
 $line = 'RESULT: {0} | Host: {1} | NemesIIS: {2} | IIS2Bleed: {3} | CVE-2026-105519: {4} | hunt: {5} | keys: {6} | {7}' -f $final, $env:COMPUTERNAME, $state.NemesIIS, $state.IIS2Bleed, $state.Bypass, $state.Hunt, $state.Keys, $detail
 Write-Output ''
 Write-Output $line

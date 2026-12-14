@@ -52,7 +52,9 @@
 
 .NOTES
     Author: Axon Consulting Services
-    Version 2.4, 2026-12-11. 2.4: an exploit request that got an error or a redirect (not 400, 403 or 404) is HIGH
+    Version 2.5, 2026-12-14. 2.5: on Windows 10 / 11 the patch lines use the shared fixed builds (25H2 included) and
+    point to Verify-CVE-2026-142748.ps1 for .NET, instead of looking for Server KBs.
+    2.4, 2026-12-11. 2.4: an exploit request that got an error or a redirect (not 400, 403 or 404) is HIGH
     only when its code could do harm and the reply took 50 ms or more, long enough to compile it; a 2xx is HIGH as
     before. The rest are one REVIEW finding (an app server had 52 HIGH findings for requests that all hit its error page).
     2.3: test-only verdict wording (below); Server 2012 / 2012 R2 report that no fix exists
@@ -74,7 +76,7 @@
     logs by their #Fields line, so custom field orders and IPv6 clients work; lists the earliest exploit request.
     Runs on Windows PowerShell 5.1 as Administrator / SYSTEM. Read-only.
     Run it:  irm a.xon.ac/iishunt | iex   (short link; works from inside the US only)
-             irm https://raw.githubusercontent.com/axoncs/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
+             irm https://raw.githubusercontent.com/jameshtw/IIS2heal/refs/heads/main/Find-IISCompromise.ps1 | iex
     Secure-IISServer.ps1 1.7 and later can run it for you once all fixes are in effect (Hunt = true).
     Optional environment variables (Datto RMM component variables work the same way):
       SinceDate   - start of the hunt window, yyyy-MM-dd (default 2026-12-08)
@@ -97,7 +99,7 @@ if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProces
 
 $ErrorActionPreference = 'SilentlyContinue'
 $ProgressPreference    = 'SilentlyContinue'
-$ScriptVersion         = '2.4'
+$ScriptVersion         = '2.5'
 
 $SinceText = if ($env:SinceDate) { $env:SinceDate } else { '2026-12-08' }
 $Since     = [datetime]::ParseExact($SinceText, 'yyyy-MM-dd', $null)
@@ -255,16 +257,19 @@ $hotfixIds = @(Get-CimInstance Win32_QuickFixEngineering | ForEach-Object { $_.H
 function Test-KBListed([string]$KB) { $hotfixIds -contains $KB }
 
 # Same fixed builds and KBs as the Verify-CVE-* scripts in this repository
-$bleedFix  = @{ 17763 = 9623; 20348 = 6016; 26100 = 34029 }
+$bleedFix  = @{ 17763 = 9623; 20348 = 6016; 26100 = 34029; 26200 = 34029 }   # 26200 = Windows 11 25H2, same updates as 26100
 $bleedHot  = @('KB5134633', 'KB5143439', 'KB5143588')        # Server 2025 hotpatches; builds below 34029
-$bypassFix = @{ 14393 = 9784; 17763 = 9625; 20348 = 6019; 26100 = 34034 }
+$bypassFix = @{ 14393 = 9784; 17763 = 9625; 20348 = 6019; 26100 = 34034; 26200 = 34034 }
 $bypassHot = @('KB5143588')
 $netKBs    = @{ 14393 = @('KB5137295'); 17763 = @('KB5137289', 'KB5137290'); 20348 = @('KB5137284', 'KB5137287'); 26100 = @('KB5137282') }
 
 $state = @{}
+# Windows 10 / 11 share build numbers with some Server versions (same fixed builds) but not their .NET KBs or hotpatches
+$isClient = [string]$cv.InstallationType -eq 'Client'
 $is2012 = ($build -eq 9200 -or $build -eq 9600) -and [string]$cv.InstallationType -like 'Server*'   # Windows 8 / 8.1 share these builds
 # NemesIIS (.NET). On Server 2016 the OS cumulative update carries the .NET 3.5 / 4.6.2-4.7.2 part.
-if ($netKBs.ContainsKey($build)) {
+if ($isClient -and $build -ne 14393) { $state.NemesIIS = 'not judged here on Windows 10 / 11: run Verify-CVE-2026-142748.ps1' }
+elseif ($netKBs.ContainsKey($build)) {
     $listed = @($netKBs[$build] | Where-Object { Test-KBListed $_ })
     if ($build -eq 14393) {
         # 2016 needs the cumulative update (14393.9782 or later) and, where .NET 4.8 is installed, KB5137295 too
@@ -278,15 +283,15 @@ if ($netKBs.ContainsKey($build)) {
 } elseif ($is2012) { $state.NemesIIS = 'NO FIX (out of support; the researchers report it is vulnerable)' }
 else { $state.NemesIIS = 'unknown for this Windows version' }
 # IIS2Bleed
-if ($build -eq 14393) { $state.IIS2Bleed = 'not affected (Server 2016)' }
+if ($build -eq 14393) { $state.IIS2Bleed = $(if ($isClient) { 'not affected (same code as Server 2016)' } else { 'not affected (Server 2016)' }) }
 elseif ($bleedFix.ContainsKey($build)) {
-    $hp = @($bleedHot | Where-Object { $build -eq 26100 -and (Test-KBListed $_) })
+    $hp = @($bleedHot | Where-Object { $build -eq 26100 -and -not $isClient -and (Test-KBListed $_) })
     $state.IIS2Bleed = if ($ubr -ge $bleedFix[$build]) { "patched ($build.$ubr)" } elseif ($hp.Count) { "patched (hotpatch $($hp[-1]))" } else { "NOT PATCHED ($build.$ubr, needs $build.$($bleedFix[$build]))" }
 } elseif ($is2012) { $state.IIS2Bleed = 'not listed by Microsoft' }
 else { $state.IIS2Bleed = 'unknown for this Windows version' }
 # CVE-2026-105519
 if ($bypassFix.ContainsKey($build)) {
-    $hp = @($bypassHot | Where-Object { $build -eq 26100 -and (Test-KBListed $_) })
+    $hp = @($bypassHot | Where-Object { $build -eq 26100 -and -not $isClient -and (Test-KBListed $_) })
     $state.Bypass = if ($ubr -ge $bypassFix[$build]) { "patched ($build.$ubr)" } elseif ($hp.Count) { "patched (hotpatch $($hp[-1]))" } else { "NOT PATCHED ($build.$ubr, needs $build.$($bypassFix[$build]))" }
 } elseif ($is2012) { $state.Bypass = 'NO FIX (out of support)' }
 else { $state.Bypass = 'unknown for this Windows version' }
